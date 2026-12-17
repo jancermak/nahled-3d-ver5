@@ -126,6 +126,67 @@ async function spust(obsah) {
   });
   // horni konstrukce nevrha stin, jinak by zatemnila cely stanek
   skupiny.horni.traverse((o) => (o.castShadow = false));
+
+  // ---------- postavy: chuze po okruhu a rozhovor v cyklu (vypinatelne) ----------
+  // souradnice v cesta jsou z Blenderu [x, y] (y do hloubky); v zobrazeni se prevedou na zBlenderu
+  const CHODCI = {
+    OSOBA_07_chodba_vpredu: { cesta: [[-1.5, -3.2], [9.5, -3.2], [9.5, 7.5], [-1.5, 7.5]], rychlost: 0.8 },
+    OSOBA_06_chodba_vpravo: { cesta: [[7.4, 1.5], [7.4, 4.0], [8.2, 4.0], [8.2, 1.5]], rychlost: 0.6 },
+  };
+  const DVOJICE = [["OSOBA_03_u_LED_ukazuje", "OSOBA_04_u_LED_diva_se"]];   // stoji proti sobe a mluvi
+  const STOJI = ["OSOBA_01_navstevnik_pred_pultem", "OSOBA_02_obsluha_za_pultem", "OSOBA_05_u_sloupu"];
+  const uzel = (jmeno) => gltf.scene.getObjectByName(jmeno);
+  // smer (x, z) ve scene -> natoceni uzlu; figura kouka svym mistnim smerem -Z (Blender +Y)
+  const natoceni = (dx, dz) => Math.atan2(-dx, -dz);
+  const osoby = [];
+  for (const [jmeno, c] of Object.entries(CHODCI)) {
+    const u = uzel(jmeno); if (!u) continue;
+    const body = c.cesta.map(([x, y]) => zBlenderu([x, y, 0]));
+    const useky = body.map((p, i) => p.distanceTo(body[(i + 1) % body.length]));
+    const L = useky.reduce((a, b) => a + b, 0);
+    const a0 = body[0], a1 = body[1];
+    u.position.copy(a0);
+    const z = { pos: a0.clone(), yaw: natoceni(a1.x - a0.x, a1.z - a0.z) };
+    osoby.push({ u, typ: "chuze", body, useky, L, v: c.rychlost, z });
+  }
+  for (const [a, b] of DVOJICE) {
+    const ua = uzel(a), ub = uzel(b); if (!ua || !ub) continue;
+    const d = ub.position.clone().sub(ua.position); d.y = 0;
+    osoby.push({ u: ua, typ: "mluvi", yaw: natoceni(d.x, d.z), z: { pos: ua.position.clone(), yaw: natoceni(d.x, d.z) }, faze: 0 });
+    osoby.push({ u: ub, typ: "mluvi", yaw: natoceni(-d.x, -d.z), z: { pos: ub.position.clone(), yaw: natoceni(-d.x, -d.z) }, faze: 1.3 });
+  }
+  STOJI.forEach((jmeno, i) => {
+    const u = uzel(jmeno); if (!u) return;
+    u.rotation.order = "YXZ";
+    u.rotation.setFromQuaternion(u.quaternion);
+    const z = { pos: u.position.clone(), yaw: u.rotation.y };
+    osoby.push({ u, typ: "stoji", z, faze: i * 2.1 });
+  });
+  const vychoziPoloha = (o) => { o.u.position.copy(o.z.pos); o.u.rotation.set(0, o.z.yaw, 0, "YXZ"); };
+  const aktualizujOsoby = (t) => {
+    for (const o of osoby) {
+      const u = o.u;
+      if (o.typ === "chuze") {
+        const kroku = t * o.v / 0.7;                       // kroky za sekundu
+        let s = (t * o.v) % o.L, i = 0;
+        while (s > o.useky[i] && i < o.useky.length - 1) { s -= o.useky[i]; i++; }
+        const a = o.body[i], b = o.body[(i + 1) % o.body.length];
+        const k = s / o.useky[i];
+        const f = kroku * Math.PI;
+        u.position.set(a.x + (b.x - a.x) * k, 0.02 * Math.abs(Math.sin(f)), a.z + (b.z - a.z) * k);
+        u.rotation.set(0, natoceni(b.x - a.x, b.z - a.z), 0.03 * Math.sin(f), "YXZ");
+      } else if (o.typ === "mluvi") {
+        const f = t + o.faze;
+        u.position.set(o.z.pos.x, o.z.pos.y + 0.006 * Math.abs(Math.sin(f * 4.5)), o.z.pos.z);
+        u.rotation.set(0.02 * Math.sin(f * 2.1), o.yaw + 0.1 * Math.sin(f * 0.9), 0.015 * Math.sin(f * 1.7), "YXZ");
+      } else {
+        const f = t * 0.3 + o.faze;
+        u.position.set(o.z.pos.x, o.z.pos.y + 0.003 * Math.sin(t * 2.2 + o.faze), o.z.pos.z);
+        u.rotation.set(0, o.z.yaw + 0.05 * Math.sin(f), 0, "YXZ");
+      }
+    }
+  };
+  let casOsob = 0, pohybZap = true;
   scene.add(gltf.scene);
 
   const kamera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.05, 200);
@@ -262,10 +323,19 @@ async function spust(obsah) {
     panel.append(b);
     if (i === 0) queueMicrotask(() => pohled(p, b, true));
   });
+  const volbaPohybu = document.createElement("input");
+  volbaPohybu.type = "checkbox"; volbaPohybu.checked = true;
+  volbaPohybu.addEventListener("change", () => {
+    pohybZap = volbaPohybu.checked;
+    if (!pohybZap) osoby.forEach(vychoziPoloha);     // vypnuto: postavy stoji ve vychozi poloze
+    kresli();
+  });
+  const popisPohybu = document.createElement("label");
+  popisPohybu.append(volbaPohybu, "Pohyb postav");
   const popisZnaceni = document.createElement("label");
   popisZnaceni.append(volbaZnaceni, "Označení ploch");
   panel.prepend(vyber);
-  panel.append(volby.horni.l, volby.postavy.l, popisZnaceni);
+  panel.append(volby.horni.l, volby.postavy.l, popisPohybu, popisZnaceni);
   ovladani.addEventListener("start", () => (let_ = null));
 
   document.body.prepend(renderer.domElement);
@@ -278,6 +348,7 @@ async function spust(obsah) {
   const hodiny = new THREE.Clock();
   renderer.setAnimationLoop(() => {
     const dt = hodiny.getDelta();
+    if (pohybZap) { casOsob += dt; aktualizujOsoby(casOsob); }
     if (let_) {
       let_.t = Math.min(1, let_.t + dt / 0.9);
       const k = let_.t * let_.t * (3 - 2 * let_.t);
